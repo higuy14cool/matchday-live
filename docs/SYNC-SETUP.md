@@ -1,61 +1,65 @@
-# Sync across devices (GitHub Pages edition)
+# Sync across devices (the free GitHub Pages copy)
 
-The static edition keeps its database in the browser. To show the same games on
-an iPad and a computer it needs one small free database to write into. The page
-talks to it through Supabase's REST API, and everything it stores there is
-encrypted with your sync code.
+On `https://higuy14cool.github.io/matchday-live/` the app runs entirely in the
+browser, so by itself it only sees the data in that one browser. Turning on sync
+gives every device one shared copy: sign in with the same account on the iPad and
+on the computer and both show the same tournaments, teams, games and scores.
 
-## One-time setup (about 5 minutes)
+Viewers stay read-only; only an admin can create or change anything.
 
-1. Open <https://supabase.com> → **Start your project** → sign in with GitHub.
-   No card is needed.
-2. **New project** → give it any name → wait for it to finish building.
-3. Open **SQL Editor** → **New query** → paste the SQL below → **Run**.
-4. Open **Project Settings → API** and copy two values:
-   - **Project URL** (looks like `https://abcdwxyz.supabase.co`)
-   - **anon public** key (the long `eyJ...` string)
+## One-time setup (about five minutes, free)
 
-Paste both into the app once: **Accounts → Sync across devices** (the page
-offers the two fields until the address is built into the page), then press
-**Start a new code**. The code that appears is the only thing your other
-devices need: **Accounts → Sync across devices → Join with this code**.
+1. Make a free project at <https://supabase.com> (any name, any region near you).
+2. In the project, open **SQL Editor → New query**, paste this and press **Run**:
 
-## The SQL
+   ```sql
+   create table if not exists public.matchday_rooms (
+     room text primary key,
+     rev bigint not null default 1,
+     payload text not null,
+     updated_at timestamptz not null default now()
+   );
 
-```sql
-create table if not exists public.matchday_rooms (
-  room text primary key,
-  rev bigint not null default 1,
-  payload text not null,
-  updated_at timestamptz not null default now()
-);
+   alter table public.matchday_rooms enable row level security;
 
-alter table public.matchday_rooms enable row level security;
+   create policy "matchday anon read"  on public.matchday_rooms for select using (true);
+   create policy "matchday anon write" on public.matchday_rooms for insert with check (true);
+   create policy "matchday anon edit"  on public.matchday_rooms for update using (true) with check (true);
+   ```
 
-create policy "matchday read"   on public.matchday_rooms for select to anon using (true);
-create policy "matchday insert" on public.matchday_rooms for insert to anon with check (true);
-create policy "matchday update" on public.matchday_rooms for update to anon using (true) with check (true);
-```
+3. Open **Project Settings → API** and copy two values:
+   * **Project URL** — looks like `https://abcdefgh.supabase.co`
+   * **anon public** key — the long one starting with `eyJ`
+4. Put them into the live page in one of two ways:
+   * **Once, in the code (best):** edit `docs/js/local/sync-config.js` and set
+     `url` and `key`. Every device that opens the page then syncs with no typing
+     at all, and whoever signs in — admin or viewer — sees the league.
+   * **Per device:** open **Accounts → Sync across devices**, paste the two
+     values, press **Save the database**, then **Turn on sync**.
 
-## How it works
+That is all. From then on, any change made on one device reaches the others
+within about five seconds, and a new device fills itself in as soon as the login
+page opens.
 
-- The sync code (20 letters and digits) is turned into an AES-GCM key with
-  PBKDF2. The row in the database holds base64 ciphertext only, so a stranger
-  reading the table learns nothing, and nobody can join without the code.
-- Every change is pushed about a second after it happens; every device checks
-  for changes every 5 seconds, so the other device updates on its own.
-- The newest write wins for the whole database. Two admins scoring the same
-  game on two devices at the same second is the only way to lose a change, so
-  keep scoring on one device and let the others watch.
-- Sync does not make the devices *live*: video and the running clock are still
-  sent the hosted way (embedded stream, or the server edition). Tournament
-  data, teams, games and results do follow the account everywhere.
+## What travels and what does not
 
-## Where the settings live
+* Tournaments, teams, games, scores, clock, referee calls and accounts travel.
+* Video recordings stay on the device that filmed them (they are large files);
+  they are not part of the synced data.
+* The admin's live camera does not travel through this shared database. To watch
+  a live game on another device, use the server edition (see the README), which
+  sends the video between devices directly.
+* Edits are last-write-wins on the whole league. If two admins score at the same
+  moment on two devices, the later save wins; use one scoring device at a time.
 
-- The database address and key can be built into the page in
-  `docs/js/local/sync-config.js`, which leaves only the code to type.
-- Until then they are typed once per device on the Accounts page and kept in
-  that browser.
-- The code and its derived key live in `localStorage` (`matchday.sync.v1`) per
-  browser, so a new device has to be given the code once.
+## A note on privacy
+
+The row is encrypted with a key built into the page, so casual browsing of the
+database shows nothing readable. It is not a bank vault: someone who reads the
+page source and the key could decrypt it. This is a small private league app, so
+that is the intended trade-off. Never put anything sensitive in team names.
+
+## If it says the key was refused
+
+The **anon public** key was copied wrong, or the project URL points at a
+different project. Copy both again from **Project Settings → API**.

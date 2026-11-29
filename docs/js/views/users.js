@@ -1,34 +1,25 @@
 import { api, getUser } from '../api.js';
 import { esc, fmtDate } from '../util.js';
 import { toast, confirmDialog, errorHTML } from '../ui.js';
-import { status, enable, disable, prettyCode, newCode, push } from '../local/sync.js';
-import { SYNC } from '../local/sync-config.js';
+import { status, configure } from '../local/sync.js';
 
 function syncPanelHTML() {
   const st = status();
-  if (st.on) {
-    const when = st.lastSyncAt ? new Date(st.lastSyncAt).toLocaleTimeString() : 'waiting';
+  if (!st.ready) {
     return `
-      <p class="tiny muted">Enter this code on your other device (Accounts → Sync across devices → Join) and it will show the same tournaments and games.</p>
-      <div class="row" style="align-items:center;gap:10px;flex-wrap:wrap">
-        <code id="sync-code" style="font-size:18px;letter-spacing:2px">${esc(prettyCode(st.code))}</code>
-        <button class="btn btn-sm btn-ghost" id="sync-copy" type="button">Copy code</button>
-        <button class="btn btn-sm btn-ghost" id="sync-now" type="button">Sync now</button>
-        <button class="btn btn-sm btn-ghost" id="sync-off" type="button">Turn off</button>
-      </div>
-      <p class="tiny ${st.error ? '' : 'muted'}" id="sync-status">${st.error ? esc(st.error) : `Last sync ${esc(when)} — checks every 5 seconds`}</p>`;
-  }
-  return `
-    <p class="tiny muted">With sync on, a game made on this device shows up on every device that enters the same code. The cloud copy is encrypted with the code, so only people holding it can read the games.</p>
-    ${SYNC.url ? '' : `
+      <p class="tiny muted">Once the shared database is set up (see <code>docs/SYNC-SETUP.md</code>, about five minutes), the same account shows the same tournaments, games and scores on every device: sign in on the iPad, sign in on the computer, same data.</p>
       <label class="field"><span>Database address</span><input id="sync-url" placeholder="https://xxxx.supabase.co" /></label>
-      <label class="field"><span>Database anon key</span><input id="sync-key" placeholder="eyJhbGciOi..." /></label>`}
-    <div class="row" style="gap:8px;flex-wrap:wrap">
-      <button class="btn btn-primary" id="sync-start" type="button">Start a new code</button>
-    </div>
-    <label class="field"><span>Or join an existing code</span><input id="sync-join-code" placeholder="ABCD-EFGH-IJKL-MNOP" autocapitalize="characters" /></label>
-    <button class="btn btn-ghost" id="sync-join" type="button">Join with this code</button>
-    <p class="tiny ${st.error ? '' : 'muted'}" id="sync-status">${st.error ? esc(st.error) : 'Sync is off on this device.'}</p>`;
+      <label class="field"><span>Database anon key</span><input id="sync-key" placeholder="eyJhbGciOi..." /></label>
+      <button class="btn btn-primary" id="sync-save" type="button">Save the database</button>
+      <div id="sync-turn-on"></div>
+      <p class="tiny muted" id="sync-status">Sync is off on this device.</p>`;
+  }
+  const when = st.lastSyncAt ? new Date(st.lastSyncAt).toLocaleTimeString() : 'waiting';
+  return `
+    <p class="tiny muted">Every device that signs in as the same account shows the same tournaments, teams and games. Changes reach the other device in a few seconds.</p>
+    <p class="tiny ${st.error ? '' : 'muted'}" id="sync-status">${
+      st.error ? esc(st.error) : st.on ? `On — last check ${esc(when)}` : 'Shared database ready — this device will catch up in a moment.'
+    }</p>`;
 }
 
 function wireSync(app) {
@@ -40,58 +31,36 @@ function wireSync(app) {
     const el = panel.querySelector('#sync-status');
     if (el) el.textContent = text;
   };
-  const fields = () => ({
-    url: panel.querySelector('#sync-url')?.value || SYNC.url,
-    key: panel.querySelector('#sync-key')?.value || SYNC.key
-  });
 
   function bind() {
-    panel.querySelector('#sync-start')?.addEventListener('click', async () => {
-      const { url, key } = fields();
-      if (!url || !key) return say('Fill in the database address and key first');
-      const code = newCode();
-      try {
-        await enable({ url, key, code });
-        redraw();
-        await navigator.clipboard?.writeText(prettyCode(code)).catch(() => {});
-        toast('Sync is on — the code is copied');
-      } catch (err) {
-        say(err.message);
+    panel.querySelector('#sync-save')?.addEventListener('click', () => {
+      const url = panel.querySelector('#sync-url')?.value || '';
+      const key = panel.querySelector('#sync-key')?.value || '';
+      if (!url.trim() || !key.trim()) return say('Fill in both the address and the key');
+      if (!configure({ url, key })) return say('That address does not look like a web address');
+      const box = panel.querySelector('#sync-turn-on');
+      if (box) {
+        box.innerHTML = `
+          <label class="field"><span>Your password, to turn sync on now</span><input id="sync-pass" type="password" autocomplete="current-password" /></label>
+          <button class="btn btn-primary" id="sync-go" type="button">Turn on sync</button>`;
+        box.querySelector('#sync-go').addEventListener('click', async () => {
+          const password = box.querySelector('#sync-pass').value;
+          if (!password) return say('Enter your password');
+          box.querySelector('#sync-go').disabled = true;
+          try {
+            const me = await api.me();
+            const username = me?.user?.username || me?.username;
+            if (!username) throw new Error('Sign in again, then turn sync on');
+            await api.login(username, password);
+            redraw();
+            toast('Sync is on for this account');
+          } catch (err) {
+            box.querySelector('#sync-go').disabled = false;
+            say(err.message);
+          }
+        });
       }
-    });
-
-    panel.querySelector('#sync-join')?.addEventListener('click', async () => {
-      const code = panel.querySelector('#sync-join-code')?.value || '';
-      const { url, key } = fields();
-      if (!code.trim()) return say('Type the code from the other device');
-      if (!url || !key) return say('Fill in the database address and key first');
-      try {
-        await enable({ url, key, code });
-        redraw();
-        toast('Joined — your games are here');
-      } catch (err) {
-        say(err.message);
-      }
-    });
-
-    panel.querySelector('#sync-copy')?.addEventListener('click', async () => {
-      await navigator.clipboard?.writeText(prettyCode(status().code)).catch(() => {});
-      toast('Code copied');
-    });
-
-    panel.querySelector('#sync-now')?.addEventListener('click', async () => {
-      try {
-        await push();
-        say('Pushed just now');
-      } catch (err) {
-        say(err.message);
-      }
-    });
-
-    panel.querySelector('#sync-off')?.addEventListener('click', () => {
-      disable();
-      redraw();
-      toast('Sync is off on this device');
+      say('Database saved — enter your password to turn sync on now, or sign out and back in.');
     });
   }
 

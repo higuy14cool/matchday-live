@@ -60,7 +60,9 @@ Object.defineProperty(navigator, 'sendBeacon', {
 });
 
 window.__matchdayLocal = { store, auth, backend };
-startSync(store);
+// The shared copy first: on a new device the accounts come from there, so the
+// first-run admin is only seeded when the shared database is genuinely empty.
+await startSync(store);
 
 await auth.seedAdmin();
 await import('../main.js');

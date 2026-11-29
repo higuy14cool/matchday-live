@@ -1,18 +1,23 @@
-// Keeps the browser database in step with the same database on other devices.
-// One short code holds the secret: the row in the cloud is encrypted with a key
-// derived from it, so whoever can read the table still cannot read the games.
+// Keeps the browser database in step with the same app on other devices. One
+// app install shares one encrypted row, so any account that signs in anywhere —
+// admin or viewer — sees the same tournaments and games. Viewers stay read-only
+// because the UI refuses to edit for them; this file only moves data.
 // Talks to a Postgres table over Supabase's REST API (see SYNC-SETUP.md).
 
 import { SYNC } from './sync-config.js';
 
-const CONFIG_KEY = 'matchday.sync.v1';
+const DB_KEY = 'matchday.sync.db.v1';   // { url, key } — the shared database
+const REV_KEY = 'matchday.sync.rev.v1'; // newest revision this device has seen
 const POLL_MS = 5000;
 const PUSH_DELAY = 1200;
 const TABLE = 'matchday_rooms';
-const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const SPACE = 'matchday-main'; // one league per deployment; see SYNC-SETUP.md
 
 let store = null;
-let cfg = null; // { url, key, room, code, rev }
+let db = null;       // { url, key }
+let room = '';       // this app's row in the shared table
+let rev = 0;         // newest revision pushed or read
+let key = null;      // crypto key for that row
 let pollTimer = null;
 let pushTimer = null;
 let running = false;
@@ -22,87 +27,64 @@ let lastError = '';
 let lastSyncAt = 0;
 
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 
-function clean(text) {
-  return String(text || '').trim().replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+const b64 = bytes => btoa(String.fromCharCode(...bytes));
+const unb64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+
+async function digest(text) {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(text)));
 }
 
-export function prettyCode(code) {
-  return String(code || '').match(/.{1,4}/g)?.join('-') || '';
+function hex(bytes) {
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 }
 
-export function newCode() {
-  const bytes = new Uint8Array(20);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, b => ALPHABET[b % ALPHABET.length]).join('');
+async function ensureSpace() {
+  if (room && key) return;
+  room = hex(await digest(`matchday-room:${SPACE}`)).slice(0, 24);
+  key = await crypto.subtle.importKey('raw', await digest(`matchday-secret:${SPACE}`), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  rev = Number(localStorage.getItem(REV_KEY) || 0) || 0;
 }
 
-async function hex(text) {
-  const bits = await crypto.subtle.digest('SHA-256', encoder.encode(text));
-  return Array.from(new Uint8Array(bits), b => b.toString(16).padStart(2, '0')).join('');
-}
-
-async function keyFor(code) {
-  const base = await crypto.subtle.importKey('raw', encoder.encode(code), 'PBKDF2', false, ['deriveKey']);
-  return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt: encoder.encode('matchday-sync-v1'), iterations: 150000, hash: 'SHA-256' },
-    base,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
-
-async function seal(code, text) {
+async function seal(text) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await keyFor(code);
   const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, encoder.encode(text));
-  const joined = new Uint8Array(iv.length + ct.byteLength);
-  joined.set(iv);
-  joined.set(new Uint8Array(ct), iv.length);
-  return btoa(String.fromCharCode(...joined));
+  return b64(new Uint8Array([...iv, ...new Uint8Array(ct)]));
 }
 
-async function open(code, sealed) {
-  const raw = Uint8Array.from(atob(sealed), c => c.charCodeAt(0));
-  const key = await keyFor(code);
+async function open(sealed) {
+  const raw = unb64(sealed);
   const clear = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.slice(0, 12) }, key, raw.slice(12));
-  return new TextDecoder().decode(clear);
+  return decoder.decode(clear);
 }
 
-function readConfig() {
+function readJson(name) {
   try {
-    const raw = JSON.parse(localStorage.getItem(CONFIG_KEY) || 'null');
-    if (!raw || !raw.url || !raw.key || !raw.room || !raw.code) return null;
-    return raw;
+    return JSON.parse(localStorage.getItem(name) || 'null');
   } catch {
     return null;
   }
 }
 
-function writeConfig(next) {
-  cfg = next;
-  if (next) localStorage.setItem(CONFIG_KEY, JSON.stringify(next));
-  else localStorage.removeItem(CONFIG_KEY);
+function loadDb() {
+  const saved = readJson(DB_KEY);
+  const url = String(saved?.url || SYNC.url || '').trim().replace(/\/+$/, '');
+  const token = String(saved?.key || SYNC.key || '').trim();
+  db = url && token ? { url, key: token } : null;
+  return db;
 }
 
-function base() {
-  return (cfg?.url || '').replace(/\/+$/, '');
-}
-
-function headers() {
-  return {
-    apikey: cfg.key,
-    Authorization: `Bearer ${cfg.key}`,
-    'Content-Type': 'application/json'
-  };
+function saveRev(next) {
+  rev = next;
+  localStorage.setItem(REV_KEY, String(next));
 }
 
 export function status() {
   return {
+    ready: !!db,
     on: running,
-    code: cfg?.code || '',
-    rev: cfg?.rev || 0,
+    rev,
     lastSyncAt,
     error: lastError
   };
@@ -112,60 +94,12 @@ function announce() {
   dispatchEvent(new CustomEvent('matchday:sync-status', { detail: status() }));
 }
 
-async function pull() {
-  const res = await fetch(`${base()}/rest/v1/${TABLE}?room=eq.${encodeURIComponent(cfg.room)}&select=rev,payload`, {
-    headers: headers()
-  });
-  if (!res.ok) throw new Error(await explain(res));
-  const rows = await res.json();
-  const row = rows && rows[0];
-  if (!row) return false;
-
-  const rev = Number(row.rev) || 0;
-  if (rev <= (cfg.rev || 0)) {
-    lastSyncAt = Date.now();
-    return false;
-  }
-
-  let db;
-  try {
-    db = JSON.parse(await open(cfg.code, row.payload));
-  } catch {
-    throw new Error('That sync code does not match this game data');
-  }
-  applying = true;
-  try {
-    // The other device has its own account ids: keep this device signed in by name.
-    const before = localStorage.getItem('matchday.session.v1');
-    const name = before ? store.user(before)?.username : '';
-    store.replaceAll(db);
-    if (before && !store.user(before)) {
-      const again = name ? store.userByName(name) : null;
-      if (again) localStorage.setItem('matchday.session.v1', again.id);
-      else localStorage.removeItem('matchday.session.v1');
-    }
-    writeConfig({ ...cfg, rev });
-    dispatchEvent(new CustomEvent('matchday:external-change'));
-  } finally {
-    applying = false;
-  }
-  lastSyncAt = Date.now();
-  return true;
-}
-
-export async function push() {
-  if (!cfg || applying) return false;
-  const rev = (cfg.rev || 0) + 1;
-  const payload = await seal(cfg.code, JSON.stringify({ ...store.data, updatedAt: Date.now() }));
-  const res = await fetch(`${base()}/rest/v1/${TABLE}?on_conflict=room`, {
-    method: 'POST',
-    headers: { ...headers(), Prefer: 'resolution=merge-duplicates,return=minimal' },
-    body: JSON.stringify([{ room: cfg.room, rev, payload, updated_at: new Date().toISOString() }])
-  });
-  if (!res.ok) throw new Error(await explain(res));
-  writeConfig({ ...cfg, rev });
-  lastSyncAt = Date.now();
-  return true;
+function headers() {
+  return {
+    apikey: db.key,
+    Authorization: `Bearer ${db.key}`,
+    'Content-Type': 'application/json'
+  };
 }
 
 async function explain(res) {
@@ -179,22 +113,83 @@ async function explain(res) {
   return `The sync server said ${res.status}${detail ? `: ${detail}` : ''}`;
 }
 
+/** Replaces this device's copy when the other device has a newer one. */
+async function pull() {
+  const res = await fetch(`${db.url}/rest/v1/${TABLE}?room=eq.${encodeURIComponent(room)}&select=rev,payload`, {
+    headers: headers()
+  });
+  if (!res.ok) throw new Error(await explain(res));
+  const row = (await res.json())[0];
+  if (!row) return false;
+
+  const found = Number(row.rev) || 0;
+  if (found <= rev) {
+    lastSyncAt = Date.now();
+    return false;
+  }
+
+  let data;
+  try {
+    data = JSON.parse(await open(row.payload));
+  } catch {
+    throw new Error('This device could not read the shared copy of the app data');
+  }
+
+  applying = true;
+  try {
+    // The other device has its own account ids: keep this device signed in by name.
+    const before = localStorage.getItem('matchday.session.v1');
+    const name = before ? store.user(before)?.username : '';
+    store.replaceAll(data);
+    if (before && !store.user(before)) {
+      const again = name ? store.userByName(name) : null;
+      if (again) localStorage.setItem('matchday.session.v1', again.id);
+      else localStorage.removeItem('matchday.session.v1');
+    }
+    saveRev(found);
+    dispatchEvent(new CustomEvent('matchday:external-change'));
+  } finally {
+    applying = false;
+  }
+  lastSyncAt = Date.now();
+  return true;
+}
+
+async function push() {
+  if (!db || applying) return false;
+  const next = rev + 1;
+  const payload = await seal(JSON.stringify({ ...store.data, updatedAt: Date.now() }));
+  const res = await fetch(`${db.url}/rest/v1/${TABLE}?on_conflict=room`, {
+    method: 'POST',
+    headers: { ...headers(), Prefer: 'resolution=merge-duplicates,return=minimal' },
+    body: JSON.stringify([{ room, rev: next, payload, updated_at: new Date().toISOString() }])
+  });
+  if (!res.ok) throw new Error(await explain(res));
+  saveRev(next);
+  lastSyncAt = Date.now();
+  return true;
+}
+
+async function flush() {
+  if (!running || busy) return;
+  busy = true;
+  try {
+    // Catch up first, so a stale device never writes over a newer copy.
+    await pull();
+    await push();
+    lastError = '';
+  } catch (err) {
+    lastError = err.message;
+  } finally {
+    busy = false;
+    announce();
+  }
+}
+
 function schedulePush() {
   if (!running || applying) return;
   clearTimeout(pushTimer);
-  pushTimer = setTimeout(async () => {
-    if (busy) return;
-    busy = true;
-    try {
-      await push();
-      lastError = '';
-    } catch (err) {
-      lastError = err.message;
-    } finally {
-      busy = false;
-      announce();
-    }
-  }, PUSH_DELAY);
+  pushTimer = setTimeout(flush, PUSH_DELAY);
 }
 
 async function tick() {
@@ -211,56 +206,47 @@ async function tick() {
   }
 }
 
-/** Remembers settings and starts syncing; `next` needs url, key and code. */
-export async function enable(next) {
-  const code = clean(next.code);
-  if (code.length < 12) throw new Error('A sync code is at least 12 letters and digits');
-  writeConfig({
-    url: String(next.url || SYNC.url || '').trim(),
-    key: String(next.key || SYNC.key || '').trim(),
-    code,
-    room: (await hex(`matchday-room:${code}`)).slice(0, 24),
-    rev: 0
-  });
-  if (!cfg.url || !cfg.key) {
-    writeConfig(null);
-    throw new Error('This page has no database address built in yet');
-  }
+function startPolling() {
   running = true;
-  lastError = '';
+  clearInterval(pollTimer);
+  pollTimer = setInterval(tick, POLL_MS);
+}
+
+/** Saves the shared database address and key, then starts using it. */
+export async function configure(next) {
+  const url = String(next?.url || '').trim().replace(/\/+$/, '');
+  const token = String(next?.key || '').trim();
+  if (url && token) localStorage.setItem(DB_KEY, JSON.stringify({ url, key: token }));
+  else localStorage.removeItem(DB_KEY);
+  loadDb();
+  await activate(true);
+  return !!db;
+}
+
+/** Loads the shared copy now and keeps checking; safe to call more than once. */
+export async function activate(publishIfEmpty = false) {
+  loadDb();
+  if (!db) {
+    announce();
+    return status();
+  }
+  await ensureSpace();
+  startPolling();
   try {
-    // Join: take whatever the other device already published.
     const found = await pull();
-    if (!found) await push();
+    if (!found && publishIfEmpty) await push();
+    lastError = '';
   } catch (err) {
     lastError = err.message;
   }
-  clearInterval(pollTimer);
-  pollTimer = setInterval(tick, POLL_MS);
   announce();
   return status();
 }
 
-export function disable() {
-  running = false;
-  clearInterval(pollTimer);
-  clearTimeout(pushTimer);
-  pollTimer = null;
-  writeConfig(null);
-  lastError = '';
-  announce();
-}
-
-/** Wires the sync to the database; safe to call once at boot. */
-export function startSync(theStore) {
+/** Wires the sync to the store; called once at boot, before the first render. */
+export async function startSync(theStore) {
   if (store) return;
   store = theStore;
   store.onSave = schedulePush;
-  cfg = readConfig();
-  if (cfg) {
-    running = true;
-    tick();
-    pollTimer = setInterval(tick, POLL_MS);
-  }
-  announce();
+  await activate(true);
 }
