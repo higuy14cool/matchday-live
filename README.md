@@ -78,9 +78,11 @@ The JSON file is the whole database: back it up (or keep the disk) and nothing i
 
 Everything the server does (tournaments, brackets, quick games, the clock, the referee bar, penalty shootouts, deleting games) runs in the browser, and `fetch('/api/...')` is answered locally by a small router in `docs/js/local/`. Data is saved in the browser's `localStorage`, camera recordings in IndexedDB, and password hashing uses WebCrypto (PBKDF2). The first visit seeds the admin account `higuy14/cool` / `favgame1`.
 
+**Sync across devices:** the Pages edition can share one database between an iPad and a computer through a free Supabase project — start a sync code on one device, type it on the other, and both show the same tournaments, teams and games. The cloud copy is encrypted with that code. Setup (one free account, one SQL snippet, about five minutes) is in [docs/SYNC-SETUP.md](docs/SYNC-SETUP.md).
+
 What a static page cannot do, and the hosted server can:
 
-- **Data stays in one browser.** Tournaments and games you create on your phone are not on your laptop, and a viewer account only exists in the browser where it was made (create viewers on that device from **Accounts**).
+- **Data lives in one browser until sync is turned on**, and a viewer account only exists in the browsers that hold that database (create viewers from **Accounts**).
 - **Live sync is per tab.** Two tabs on one device stay in sync through `BroadcastChannel`; a phone in the stands watching your stream on another device sees its own local copy — use the server edition for that.
 - **Streaming works between tabs** (WebRTC with a `BroadcastChannel` signal), not between devices — browsers need a real signaling server for that.
 - **Recordings live in that browser's IndexedDB**, so a replay is available on the device that filmed it; clearing site data deletes them.

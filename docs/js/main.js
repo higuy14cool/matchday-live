@@ -122,6 +122,15 @@ setUnauthorizedHandler(() => {
 
 window.addEventListener('hashchange', route);
 
+// Another device (or another tab) wrote the database: redraw what is on screen.
+let redrawTimer = null;
+window.addEventListener('matchday:external-change', () => {
+  if (!getUser() || location.hash.startsWith('#/g/')) return;
+  if (document.querySelector('.modal-backdrop')) return;
+  clearTimeout(redrawTimer);
+  redrawTimer = setTimeout(() => route(), 400);
+});
+
 topnav.addEventListener('click', async e => {
   const out = e.target.closest('[data-action="logout"]');
   if (!out) return;

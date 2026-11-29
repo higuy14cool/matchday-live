@@ -7,6 +7,7 @@ import { createAuth } from './auth.js';
 import { createBackend } from './backend.js';
 import { publishGame } from '../live.js';
 import { publicGame } from './gameplay.js';
+import { startSync } from './sync.js';
 
 const store = new Store();
 const auth = createAuth({ store });
@@ -59,6 +60,7 @@ Object.defineProperty(navigator, 'sendBeacon', {
 });
 
 window.__matchdayLocal = { store, auth, backend };
+startSync(store);
 
 await auth.seedAdmin();
 await import('../main.js');
