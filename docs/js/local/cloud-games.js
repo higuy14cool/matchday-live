@@ -115,7 +115,11 @@ export function attachCloudGames(store) {
     if (cloud.stateIsStale(data)) return;
     lastSeen.set(data.game.id, Date.now());
     upsert(store, data);
-    if (data.publicGame) publishLocal(data.publicGame);
+    if (data.publicGame) {
+      const pub = { ...data.publicGame };
+      delete pub.recording; // that file is on the other device
+      publishLocal(pub);
+    }
     dispatchEvent(new CustomEvent('matchday:external-change'));
   });
 

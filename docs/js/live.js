@@ -70,14 +70,14 @@ function post(gameId, payload, { relay = true } = {}) {
 export function publishGame(game) {
   if (!game || !game.id) return;
   for (const socket of socketsOf(game.id)) socket.emit('game', { type: 'game', game });
-  post(game.id, { kind: 'game', game });
+  post(game.id, { kind: 'game', game, from: cloud.DEVICE_ID });
 }
 
 /** A game copied from another device: refresh the views here, send nothing back. */
 export function publishLocal(game) {
   if (!game || !game.id) return;
   for (const socket of socketsOf(game.id)) socket.emit('game', { type: 'game', game });
-  post(game.id, { kind: 'game', game }, { relay: false });
+  post(game.id, { kind: 'game', game, from: cloud.DEVICE_ID }, { relay: false });
 }
 
 // The Pages edition keeps the real record in a store; boot.js hands us a way
@@ -214,7 +214,13 @@ export class GameSocket {
     }
 
     if (msg.kind === 'game') {
-      this.emit('game', { type: 'game', game: msg.game });
+      const game = msg.game;
+      // A recording stays on the device that filmed it, so pointing the replay
+      // player at another device's file only ever ends in "the recording is gone".
+      if (game && game.recording && (typeof msg.from !== 'string' || !msg.from.startsWith(cloud.DEVICE_ID))) {
+        game.recording = null;
+      }
+      this.emit('game', { type: 'game', game });
       return;
     }
 
