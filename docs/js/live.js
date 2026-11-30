@@ -1,6 +1,14 @@
+import * as cloud from './cloud.js';
+
+// Phones on mobile data sit behind carrier NAT, where a direct connection
+// rarely forms on its own: the relay below is the free Open Relay TURN
+// service, used only when a direct path fails.
 const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:global.stun.twilio.com:3478' }
+  { urls: 'stun:global.stun.twilio.com:3478' },
+  { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
+  { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
+  { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' }
 ];
 
 // ---------------------------------------------------------------- game room
@@ -11,6 +19,7 @@ const ICE_SERVERS = [
 const rooms = new Map(); // gameId -> Set<GameSocket> (this tab)
 const channels = new Map(); // gameId -> BroadcastChannel (every tab)
 const peers = new Map(); // gameId -> Set<socket id> heard from other tabs
+const onAirPeers = new Map(); // gameId -> Set<socket id> that said they are filming
 let socketSeq = 0;
 
 function channelFor(gameId) {
@@ -26,27 +35,79 @@ function peersOf(gameId) {
   return peers.get(gameId);
 }
 
+function onAirPeersOf(gameId) {
+  if (!onAirPeers.has(gameId)) onAirPeers.set(gameId, new Set());
+  return onAirPeers.get(gameId);
+}
+
 function socketsOf(gameId) {
   if (!rooms.has(gameId)) rooms.set(gameId, new Set());
   return rooms.get(gameId);
 }
 
-function post(gameId, payload) {
-  const channel = channelFor(gameId);
-  if (channel) channel.postMessage(payload);
+// RTCIceCandidate and RTCSessionDescription are not structured-clone friendly
+// everywhere, and the cloud link needs plain JSON anyway.
+function cleanCandidate(candidate) {
+  return typeof candidate.toJSON === 'function' ? candidate.toJSON() : candidate;
 }
 
-/** Push a fresh game state to this tab's sockets and every other tab. */
+function plain(value) {
+  try { return JSON.parse(JSON.stringify(value)); } catch { return value; }
+}
+
+function post(gameId, payload, { relay = true } = {}) {
+  if (relay) cloud.sendRoom(gameId, payload);
+  const channel = channelFor(gameId);
+  if (!channel) return;
+  try {
+    channel.postMessage(payload);
+  } catch {
+    try { channel.postMessage(plain(payload)); } catch { /* nothing else to try */ }
+  }
+}
+
+/** Push a fresh game state to this tab's sockets and every other device. */
 export function publishGame(game) {
   if (!game || !game.id) return;
   for (const socket of socketsOf(game.id)) socket.emit('game', { type: 'game', game });
   post(game.id, { kind: 'game', game });
 }
 
+/** A game copied from another device: refresh the views here, send nothing back. */
+export function publishLocal(game) {
+  if (!game || !game.id) return;
+  for (const socket of socketsOf(game.id)) socket.emit('game', { type: 'game', game });
+  post(game.id, { kind: 'game', game }, { relay: false });
+}
+
+// The Pages edition keeps the real record in a store; boot.js hands us a way
+// to read it so a filming device can hand the full game to other devices.
+let stateProvider = null;
+
+export function setStateProvider(fn) {
+  stateProvider = fn;
+}
+
+/** Removes the retained snapshot once nobody is filming any more. */
+export function clearCloudState(gameId) {
+  setTimeout(() => cloud.clearState(gameId), 1500); // after the last "not filming" snapshot
+}
+
+/** Publishes the current record for a game (score, clock, events) to the cloud. */
+export function refreshCloud(gameId, { streaming = true } = {}) {
+  if (!stateProvider) return;
+  try {
+    const data = stateProvider(gameId);
+    if (data && data.game) cloud.publishState(gameId, { ...data, streaming });
+  } catch (err) {
+    console.warn('Could not publish the game state', err);
+  }
+}
+
 export class GameSocket {
   constructor(gameId) {
     this.gameId = gameId;
-    this.id = `s${socketSeq++}`;
+    this.id = `${cloud.DEVICE_ID}s${socketSeq++}`;
     this.handlers = new Map();
     this.connected = false;
     this.onAir = false;
@@ -76,9 +137,16 @@ export class GameSocket {
     if (channel) channel.addEventListener('message', this.onChannel);
     this.connected = true;
 
+    this.unsub = [cloud.joinRoom(this.gameId, msg => this.receive(msg))];
+    // A beacon keeps devices on other networks aware of each other, and
+    // recovers a broadcast that started before this tab arrived.
+    // Presence on the wire reports only this device's own camera, never the
+    // aggregate: an aggregate echoed back would look like a new broadcaster.
+    this.beacon = setInterval(() => post(this.gameId, { kind: 'here', from: this.id, onAir: this.onAir }), 12000);
+
     this.emit('status', { connected: true });
-    this.emit('hello', { type: 'hello', id: this.id, gameId: this.gameId, viewers: peersOf(this.gameId).size, onAir: false });
-    post(this.gameId, { kind: 'here', from: this.id });
+    this.emit('hello', { type: 'hello', id: this.id, gameId: this.gameId, viewers: peersOf(this.gameId).size, onAir: this.anyOnAir() });
+    post(this.gameId, { kind: 'here', from: this.id, onAir: this.onAir });
   }
 
   send(message) {
@@ -110,26 +178,38 @@ export class GameSocket {
     }
   }
 
+  /** Some device — this one or another — is filming this game. */
+  anyOnAir() {
+    return this.onAir || onAirPeersOf(this.gameId).size > 0;
+  }
+
+  pushPresence() {
+    this.emit('presence', { type: 'presence', viewers: peersOf(this.gameId).size, onAir: this.anyOnAir() });
+  }
+
   receive(msg) {
     if (!msg || !this.connected || msg.from === this.id) return;
 
     if (msg.kind === 'here') {
       peersOf(this.gameId).add(msg.from);
-      post(this.gameId, { kind: 'here-too', from: this.id, to: msg.from });
+      if (msg.onAir) onAirPeersOf(this.gameId).add(msg.from);
+      post(this.gameId, { kind: 'here-too', from: this.id, to: msg.from, onAir: this.onAir });
       this.emit('viewer-joined', { type: 'viewer-joined', viewerId: msg.from });
-      this.emit('presence', { type: 'presence', viewers: peersOf(this.gameId).size, onAir: this.onAir });
+      this.pushPresence();
       return;
     }
 
     if (msg.kind === 'here-too' && (!msg.to || msg.to === this.id)) {
       peersOf(this.gameId).add(msg.from);
-      this.emit('presence', { type: 'presence', viewers: peersOf(this.gameId).size, onAir: this.onAir });
+      if (msg.onAir) onAirPeersOf(this.gameId).add(msg.from);
+      this.pushPresence();
       return;
     }
 
     if (msg.kind === 'gone') {
       peersOf(this.gameId).delete(msg.from);
-      this.emit('presence', { type: 'presence', viewers: peersOf(this.gameId).size, onAir: this.onAir });
+      onAirPeersOf(this.gameId).delete(msg.from);
+      this.pushPresence();
       return;
     }
 
@@ -139,6 +219,8 @@ export class GameSocket {
     }
 
     if (msg.kind === 'onair') {
+      if (msg.on) onAirPeersOf(this.gameId).add(msg.from);
+      else onAirPeersOf(this.gameId).delete(msg.from);
       // Another tab took the camera: this one steps down or starts watching.
       if (msg.on && this.onAir) {
         this.onAir = false;
@@ -146,7 +228,8 @@ export class GameSocket {
       } else {
         this.emit('onair', { type: 'onair', on: Boolean(msg.on), viewers: peersOf(this.gameId).size });
       }
-      this.emit('presence', { type: 'presence', viewers: peersOf(this.gameId).size, onAir: Boolean(msg.on) });
+      if (msg.on && !this.onAir) post(this.gameId, { kind: 'here', from: this.id, onAir: this.onAir });
+      this.pushPresence();
       return;
     }
 
@@ -158,10 +241,16 @@ export class GameSocket {
   close() {
     if (!this.connected) return;
     this.connected = false;
+    clearInterval(this.beacon);
+    for (const off of this.unsub || []) {
+      try { off(); } catch { /* already gone */ }
+    }
+    this.unsub = [];
     const channel = channelFor(this.gameId);
     if (channel) channel.removeEventListener('message', this.onChannel);
     socketsOf(this.gameId).delete(this);
     peersOf(this.gameId).delete(this.id);
+    onAirPeersOf(this.gameId).delete(this.id);
     if (this.onAir) post(this.gameId, { kind: 'onair', from: this.id, on: false });
     post(this.gameId, { kind: 'gone', from: this.id });
   }
@@ -197,7 +286,7 @@ export class Broadcaster {
     for (const track of this.stream.getTracks()) pc.addTrack(track, this.stream);
     pc.onicecandidate = event => {
       if (event.candidate) {
-        this.socket.send({ type: 'signal', to: viewerId, data: { kind: 'candidate', candidate: event.candidate } });
+        this.socket.send({ type: 'signal', to: viewerId, data: { kind: 'candidate', candidate: cleanCandidate(event.candidate) } });
       }
     };
     pc.onconnectionstatechange = () => this.onPeer(viewerId, pc.connectionState);
@@ -210,7 +299,7 @@ export class Broadcaster {
       const pc = this.peer(viewerId);
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      this.socket.send({ type: 'signal', to: viewerId, data: { kind: 'offer', sdp: pc.localDescription } });
+      this.socket.send({ type: 'signal', to: viewerId, data: { kind: 'offer', sdp: plain(pc.localDescription) } });
     } catch (err) {
       console.warn('Could not offer to viewer', err);
     }
@@ -302,7 +391,7 @@ export class Viewer {
     };
     pc.onicecandidate = event => {
       if (event.candidate) {
-        this.socket.send({ type: 'signal', to: from, data: { kind: 'candidate', candidate: event.candidate } });
+        this.socket.send({ type: 'signal', to: from, data: { kind: 'candidate', candidate: cleanCandidate(event.candidate) } });
       }
     };
     pc.onconnectionstatechange = () => {
@@ -315,7 +404,7 @@ export class Viewer {
       await pc.setRemoteDescription(sdp);
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      this.socket.send({ type: 'signal', to: from, data: { kind: 'answer', sdp: pc.localDescription } });
+      this.socket.send({ type: 'signal', to: from, data: { kind: 'answer', sdp: plain(pc.localDescription) } });
       for (const candidate of this.pending) {
         try { await pc.addIceCandidate(candidate); } catch { /* stale */ }
       }

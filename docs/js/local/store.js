@@ -31,6 +31,7 @@ export class Store {
   constructor() {
     this.data = read();
     this.onSave = null; // set by sync.js: called after every write
+    this.quiet = false; // set while mirroring another device's game: no push upstream
     // Another tab wrote the database: reload it and let the UI redraw.
     addEventListener('storage', event => {
       if (event.key !== KEY) return;
@@ -46,7 +47,7 @@ export class Store {
       console.error('Could not write the local database', err);
       dispatchEvent(new CustomEvent('matchday:storage-full'));
     }
-    if (this.onSave) this.onSave();
+    if (this.onSave && !this.quiet) this.onSave();
   }
 
   flush() { this.save(); }

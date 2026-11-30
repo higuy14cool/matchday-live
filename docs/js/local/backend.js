@@ -792,8 +792,9 @@ export function createBackend({ store, auth, publishGame = () => {} }) {
     }
 
     if (seg[0] === 'live' && m === 'GET') {
+      const fresh = g => !g.cloudAt || Date.now() - g.cloudAt < 90000; // another device's copy goes cold
       const rows = store.games
-        .filter(g => g.status === 'live')
+        .filter(g => fresh(g) && (g.status === 'live' || g.cloudStreaming))
         .map(g => {
           const home = store.team(g.homeTeamId);
           const away = store.team(g.awayTeamId);

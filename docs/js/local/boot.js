@@ -8,9 +8,11 @@ import { createBackend } from './backend.js';
 import { publishGame } from '../live.js';
 import { publicGame } from './gameplay.js';
 import { startSync } from './sync.js';
+import { attachCloudGames } from './cloud-games.js';
 
 const store = new Store();
 const auth = createAuth({ store });
+attachCloudGames(store);
 // Sockets get the same trimmed shape the hosted server broadcast.
 const backend = createBackend({ store, auth, publishGame: game => publishGame(publicGame(game)) });
 

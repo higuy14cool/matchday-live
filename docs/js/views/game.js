@@ -2,7 +2,7 @@ import { api, canEdit } from '../api.js';
 import { toast, confirmDialog, showFormModal, copyText } from '../ui.js';
 import { esc, colorOf, clockState, periodLabel, embedUrl, SPORT_LABEL, eventLabel, pensLabel, OVERLAY_EVENTS } from '../util.js';
 import { feedItem, sportPill, statusPill } from '../components.js';
-import { GameSocket, Broadcaster, Viewer, getCamera } from '../live.js';
+import { GameSocket, Broadcaster, Viewer, getCamera, refreshCloud, clearCloudState } from '../live.js';
 import { openStreamLink } from './forms.js';
 
 const NEXT_PERIOD_LABEL = { soccer: 'Next half', basketball: 'Next quarter' };
@@ -147,6 +147,7 @@ export async function renderGame(app, id) {
   let recordStartedAt = 0;
   let videoReady = false;
   let remoteOnAir = false;
+  let cloudTimer = null;
   let viewers = 0;
   let stageState = 'idle';
   let replayView = null;
@@ -704,6 +705,12 @@ export async function renderGame(app, id) {
       broadcaster = new Broadcaster({ socket, stream, onPeer: () => {} });
       broadcasterActive = true;
       broadcaster.start();
+      // Share the scoreboard with devices that are not on this network.
+      refreshCloud(game.id);
+      clearInterval(cloudTimer);
+      cloudTimer = setInterval(() => {
+        if (broadcasterActive && alive) refreshCloud(game.id);
+      }, 5000);
       beginRecording(stream);
       videoEl.srcObject = stream;
       videoEl.muted = true;
@@ -719,6 +726,12 @@ export async function renderGame(app, id) {
   }
 
   function stopBroadcast(sendOff = false) {
+    clearInterval(cloudTimer);
+    cloudTimer = null;
+    if (broadcasterActive) {
+      refreshCloud(game.id, { streaming: false });
+      clearCloudState(game.id);
+    }
     finishRecording().then(saveRecording);
     if (broadcaster) broadcaster.stop(sendOff);
     broadcaster = null;
@@ -949,6 +962,7 @@ export async function renderGame(app, id) {
   return () => {
     alive = false;
     clearInterval(ticker);
+    clearInterval(cloudTimer);
     clearTimeout(bumpTimer);
     app.removeEventListener('click', onClick);
     document.removeEventListener('fullscreenchange', syncFsLabel);
