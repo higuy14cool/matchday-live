@@ -540,6 +540,7 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .rapid-btn.red, .rapid-btn.yellow_red { color: #ff8b8b; border-color: rgba(255, 93, 93, .38); }
 .rapid-btn.goal { color: var(--lime); border-color: rgba(154, 230, 75, .4); }
 .rapid-btn.minus_goal { color: var(--muted); }
+.rapid-btn.replay { color: #c9a7ff; border-color: rgba(180, 140, 255, .45); }
 /* penalty shootout score */
 .sb-pens {
   font-size: 12px;

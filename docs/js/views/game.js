@@ -109,8 +109,12 @@ function rapidActions(game) {
   ];
 }
 
-function rapidBarHTML(game) {
-  return rapidActions(game).map(a => `<button type="button" class="rapid-btn ${a.type}" data-rapid="${a.type}" title="${esc(a.title)}">${a.label}</button>`).join('');
+function rapidBarHTML(game, { replay = false } = {}) {
+  const buttons = rapidActions(game).map(a => `<button type="button" class="rapid-btn ${a.type}" data-rapid="${a.type}" title="${esc(a.title)}">${a.label}</button>`).join('');
+  const replayBtn = replay
+    ? '<button type="button" class="rapid-btn replay" data-act="replay" title="Replay a part of the video on the stream">🔁 Show replay</button>'
+    : '';
+  return buttons + replayBtn;
 }
 
 function stageHTML() {
@@ -123,6 +127,7 @@ function stageHTML() {
       <div class="stage-top" id="stage-top">
         <span class="stage-badge hidden" id="stage-live-badge"><span style="color:var(--red)">●</span> LIVE</span>
         <span class="stage-badge hidden" id="stage-replay-badge">▶ Replay</span>
+        <span class="stage-badge hidden" id="stage-clip-badge">🔁 Replay</span>
         <span class="stage-badge hidden" id="stage-viewers"></span>
       </div>
       <div class="stage-overlay" id="stage-overlay"></div>
@@ -145,6 +150,13 @@ export async function renderGame(app, id) {
   let recorder = null;
   let recordedChunks = [];
   let recordStartedAt = 0;
+  let cameraStream = null;
+  // The last minute of the broadcast, kept so a replay can be cut out of it.
+  let recordMime = '';
+  let clipHeader = null;
+  const clipChunks = [];
+  const CLIP_WINDOW_MS = 90000;
+  let replayNow = null;
   let videoReady = false;
   let remoteOnAir = false;
   let cloudTimer = null;
@@ -410,7 +422,7 @@ export async function renderGame(app, id) {
     const bar = $('#stage-actbar');
     const showBar = owner && game.status !== 'final';
     bar.classList.toggle('hidden', !showBar);
-    bar.innerHTML = showBar ? rapidBarHTML(game) : '';
+    bar.innerHTML = showBar ? rapidBarHTML(game, { replay: broadcasterActive }) : '';
     renderStageEvents();
     syncReplayScore(true);
   }
@@ -622,23 +634,393 @@ export async function renderGame(app, id) {
     });
   }
 
+  // ---------------------------------------------------------------- replays
+  /** Seconds of broadcast the picker can reach back into. */
+  function replayReach() {
+    if (!clipChunks.length) return 0;
+    return Math.max(1, Math.floor((Date.now() - clipChunks[0].at) / 1000));
+  }
+
+  /**
+   * The recorder's chunks only replay when they are fed back through a
+   * MediaSource: a blob cut out of the middle of a WebM has no header and stalls
+   * on its first frame. MediaSource keeps the recording's own timeline, so the
+   * admin can jump to any second of the last minute.
+   */
+  function clipMimeType() {
+    const mimeType = recordMime || recordingMimeType();
+    if (!mimeType || typeof MediaSource === 'undefined' || typeof Blob === 'undefined') return '';
+    const candidates = [mimeType, 'video/mp4;codecs="avc1.42E01E,mp4a.40.2"', 'video/webm;codecs="vp8,opus"'];
+    return candidates.find(type => {
+      try { return MediaSource.isTypeSupported(type); } catch { return false; }
+    }) || '';
+  }
+
+  async function openClipPlayer(element) {
+    const mimeType = clipMimeType();
+    if (!mimeType) throw new Error('This browser cannot replay its own recording');
+    if (!clipHeader || clipChunks.length < 2) throw new Error('Film a few more seconds, then open the replay again');
+    const created = !element;
+    const video = element || document.createElement('video');
+    video.playsInline = true;
+    video.preload = 'auto';
+    // A MediaSource only opens once its element is in the document.
+    if (!video.isConnected) {
+      video.style.cssText = 'position:fixed;left:0;bottom:0;width:2px;height:2px;opacity:.01;pointer-events:none';
+      document.body.appendChild(video);
+    }
+    const ms = new MediaSource();
+    const url = URL.createObjectURL(ms);
+    video.src = url;
+    // The header is the first chunk itself; do not feed that chunk twice.
+    const parts = clipChunks.map(c => c.data);
+    if (!parts.length || clipChunks[0].data !== clipHeader) parts.unshift(clipHeader);
+    const feed = () => new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = err => {
+        if (settled) return;
+        settled = true;
+        reject(err instanceof Error ? err : new Error('Could not prepare the replay'));
+      };
+      const giveUp = setTimeout(() => fail(new Error('Preparing the replay took too long')), 12000);
+      ms.addEventListener('error', () => fail(new Error('Could not prepare the replay')), { once: true });
+      ms.addEventListener('sourceopen', async () => {
+        let buffer;
+        try {
+          buffer = ms.addSourceBuffer(mimeType);
+          // Sequence mode rebases the recorder's timestamps, so a buffer that
+          // starts mid-recording still lines up.
+          buffer.mode = 'sequence';
+        } catch (err) { return fail(err); }
+        try {
+          for (const part of parts) {
+            if (settled) return;
+            const data = await part.arrayBuffer();
+            await new Promise((ok, bad) => {
+              const done = () => { buffer.removeEventListener('updateend', done); ok(); };
+              buffer.addEventListener('updateend', done);
+              buffer.addEventListener('error', () => bad(new Error('A part of the replay could not be read')), { once: true });
+              try { buffer.appendBuffer(data); } catch (err) { bad(err); }
+            });
+          }
+          settled = true;
+          clearTimeout(giveUp);
+          resolve();
+        } catch (err) { fail(err); }
+      }, { once: true });
+    });
+    try {
+      await feed();
+    } catch (err) {
+      URL.revokeObjectURL(url);
+      video.removeAttribute('src');
+      try { video.load(); } catch { /* already gone */ }
+      if (created) video.remove();
+      throw err;
+    }
+    // The buffered ranges can land one tick after the last append finished.
+    if (!video.buffered.length) await new Promise(res => setTimeout(res, 200));
+    // Seeking inside a MediaSource needs a known duration, or the element parks
+    // on the seek target with nothing to decode and the stream freezes.
+    try {
+      if (ms.readyState === 'open' && video.buffered.length) {
+        ms.duration = video.buffered.end(video.buffered.length - 1);
+      }
+    } catch { /* the browser keeps its own duration */ }
+    return { video, url };
+  }
+
+  /** The media-time window the admin picked: `back` seconds ago, `length` long. */
+  function clipWindow(player, back, length) {
+    const ranges = player.video.buffered;
+    if (!ranges.length) return null;
+    const edge = ranges.start(0);
+    const end = ranges.end(ranges.length - 1);
+    if (!(end > edge)) return null;
+    const from = Math.max(edge, end - Math.max(1, back));
+    const to = Math.min(end, from + Math.max(1, length));
+    return { from, to: Math.max(to, from + 0.3) };
+  }
+
+  function seekTo(video, time) {
+    return new Promise(resolve => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        video.removeEventListener('seeked', finish);
+        resolve();
+      };
+      video.addEventListener('seeked', finish);
+      setTimeout(finish, 700);
+      try { video.currentTime = time; } catch { finish(); }
+    });
+  }
+
+  /** Plays one window `times` times at `rate`; every pass restarts at `from`. */
+  function runClip(video, { from, to, rate, times, onPass, onDone }) {
+    const speed = rate || 1;
+    const span = Math.max(400, ((to - from) * 1000) / speed);
+    let pass = 0;
+    let timer = null;
+    let stopped = false;
+    // A seek can land where the decoder has no keyframe to start from. Left alone
+    // that is a frozen frame on the live stream, so try earlier and earlier spots,
+    // then give up and hand the camera back instead of showing a still picture.
+    const nudge = async () => {
+      // A decoder can only restart at a keyframe, and the recording does not say
+      // where they are, so step further back each time.
+      const floor = video.buffered.length ? video.buffered.start(0) : 0;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const at = video.currentTime;
+        await new Promise(res => setTimeout(res, 900));
+        if (stopped) return;
+        if (Math.abs(video.currentTime - at) > 0.1) return;
+        try { video.currentTime = Math.max(floor, from - 1.5 * attempt); } catch { /* ignore */ }
+        try { await video.play(); } catch { /* ignore */ }
+      }
+      if (stopped) return;
+      stopped = true;
+      clearTimeout(timer);
+      try { video.pause(); } catch { /* already gone */ }
+      if (onDone) onDone();
+    };
+    const onePass = async () => {
+      if (stopped) return;
+      pass += 1;
+      if (onPass) onPass(pass);
+      await seekTo(video, from);
+      if (stopped) return;
+      video.playbackRate = speed;
+      try { await video.play(); } catch { /* a muted retry below */ }
+      nudge();
+      timer = setTimeout(() => {
+        if (stopped) return;
+        if (pass < times) return onePass();
+        stopped = true;
+        try { video.pause(); } catch { /* already gone */ }
+        if (onDone) onDone();
+      }, span);
+    };
+    onePass();
+    return {
+      stop() {
+        stopped = true;
+        clearTimeout(timer);
+        try { video.pause(); } catch { /* already gone */ }
+      }
+    };
+  }
+
+  function clipBadge(pass, times, rate) {
+    const badge = $('#stage-clip-badge');
+    if (!badge) return;
+    badge.textContent = `\u{1F501} Replay ${rate}\u00d7 \u00b7 ${pass}/${times}`;
+    badge.classList.remove('hidden');
+  }
+
+  /** Puts the picked window on the outgoing stream, then hands the camera back. */
+  async function playClip({ back, length, times, rate }) {
+    endReplay();
+    const player = await openClipPlayer(null);
+    const win = clipWindow(player, back, length);
+    if (!win) {
+      player.video.removeAttribute('src');
+      try { player.video.load(); } catch { /* already gone */ }
+      player.video.remove();
+      URL.revokeObjectURL(player.url);
+      throw new Error('That part of the video is not ready yet — wait a second and try again');
+    }
+    // openClipPlayer kept the element off-screen; captureStream can read it.
+    const src = player.video;
+    const state = { video: src, url: player.url, stream: null, runner: null };
+    replayNow = state;
+    if (typeof src.captureStream === 'function') {
+      state.stream = src.captureStream();
+      for (const track of state.stream.getTracks()) {
+        if (broadcaster) await broadcaster.setTrack(track);
+      }
+      videoEl.srcObject = state.stream;
+      videoEl.muted = true;
+      videoEl.play().catch(() => {});
+    }
+    state.runner = runClip(src, {
+      from: win.from,
+      to: win.to,
+      rate,
+      times,
+      onPass: pass => clipBadge(pass, times, rate),
+      onDone: () => { if (replayNow === state) endReplay(); }
+    });
+  }
+
+  /** Back to the camera: viewers keep watching the live picture. */
+  function endReplay() {
+    const state = replayNow;
+    replayNow = null;
+    const badge = $('#stage-clip-badge');
+    if (badge) badge.classList.add('hidden');
+    if (!state) return;
+    if (state.runner) state.runner.stop();
+    if (state.stream) for (const track of state.stream.getTracks()) track.stop();
+    state.stream = null;
+    state.video.removeAttribute('src');
+    try { state.video.load(); } catch { /* already gone */ }
+    state.video.remove();
+    URL.revokeObjectURL(state.url);
+    if (cameraStream && broadcaster && broadcasterActive) {
+      for (const track of cameraStream.getTracks()) broadcaster.setTrack(track);
+      videoEl.srcObject = cameraStream;
+      videoEl.muted = true;
+      videoEl.play().catch(() => {});
+    }
+  }
+
+  /** Loops the picked window inside the dialog so the admin sees the crop. */
+  function wireClipPreview(form) {
+    const preview = form.querySelector('#clip-preview');
+    if (!preview) return;
+    const note = form.querySelector('[data-clip-note]');
+    const outBack = form.querySelector('[data-out="back"]');
+    const outLength = form.querySelector('[data-out="length"]');
+    const fieldsNow = () => Object.fromEntries(new FormData(form).entries());
+    let player = null;
+    let runner = null;
+    let closed = false;
+    let timer = null;
+    const show = () => {
+      const fields = fieldsNow();
+      if (outBack) outBack.textContent = fields.back;
+      if (outLength) outLength.textContent = fields.length;
+      if (!player) return;
+      const win = clipWindow(player, Number(fields.back) || 1, Number(fields.length) || 5);
+      if (!win) return;
+      if (runner) runner.stop();
+      runner = runClip(preview, {
+        from: win.from,
+        to: win.to,
+        rate: Number(fields.rate) || 1,
+        times: Infinity
+      });
+    };
+    const teardown = () => {
+      closed = true;
+      clearTimeout(timer);
+      if (runner) runner.stop();
+      runner = null;
+      if (player) {
+        URL.revokeObjectURL(player.url);
+        player = null;
+      }
+      observer.disconnect();
+    };
+    const observer = new MutationObserver(() => { if (!form.isConnected) teardown(); });
+    observer.observe(document.body, { childList: true, subtree: true });
+    form.addEventListener('input', e => {
+      clearTimeout(timer);
+      if (e.target.name === 'rate') {
+        preview.playbackRate = Number(e.target.value) || 1;
+        timer = setTimeout(show, 220);
+        return;
+      }
+      timer = setTimeout(show, 250);
+    });
+    form.addEventListener('change', () => {
+      clearTimeout(timer);
+      show();
+    });
+    preview.addEventListener('click', () => { if (runner) runner.stop(); show(); });
+    openClipPlayer(preview).then(result => {
+      if (closed) { URL.revokeObjectURL(result.url); return; }
+      player = result;
+      if (note) note.textContent = 'This is the moment you picked — it plays on a loop.';
+      show();
+    }).catch(err => {
+      if (note) note.textContent = err.message;
+    });
+  }
+
+  const REPLAY_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+
+  function openReplayDialog() {
+    if (!owner) return;
+    if (!broadcaster || !broadcasterActive) {
+      toast('Go live first — the replay is cut from the video you are filming', 'error');
+      return;
+    }
+    const reach = replayReach();
+    if (reach < 2) {
+      toast('The replay buffer is still filling — try again in a couple of seconds', 'error');
+      return;
+    }
+    const back = Math.min(6, Math.max(1, reach - 1));
+    const maxLength = Math.max(1, Math.min(20, reach - 1));
+    const bodyHTML = `
+      <p class="tiny muted" style="margin:0">Which part of this video would you like to replay?</p>
+      <label class="field"><span>Start: <b data-out="back">${back}</b>s before now</span>
+        <input type="range" name="back" min="1" max="${Math.max(1, reach - 1)}" step="1" value="${back}" />
+      </label>
+      <label class="field"><span>Clip length: <b data-out="length">5</b>s</span>
+        <input type="range" name="length" min="1" max="${maxLength}" step="1" value="${Math.min(5, maxLength)}" />
+      </label>
+      <video id="clip-preview" playsinline muted preload="auto" style="width:100%;border-radius:12px;background:#000;aspect-ratio:16/9"></video>
+      <p class="tiny muted" style="margin:0" data-clip-note>Preparing the replay…</p>
+      <label class="field"><span>How many times to replay it?</span>
+        <select class="input" name="times">${[1, 2, 3, 4, 5].map(n => `<option value="${n}"${n === 2 ? ' selected' : ''}>${n}\u00d7</option>`).join('')}</select>
+      </label>
+      <label class="field"><span>How fast or slow?</span>
+        <select class="input" name="rate">${REPLAY_RATES.map(r => `<option value="${r}"${r === 1 ? ' selected' : ''}>${r}\u00d7</option>`).join('')}</select>
+      </label>`;
+    const modal = showFormModal({
+      title: 'Show replay',
+      submitLabel: 'Play on stream',
+      bodyHTML,
+      onSubmit: async fields => {
+        await playClip({
+          back: Number(fields.back) || 1,
+          length: Number(fields.length) || 5,
+          times: Math.max(1, Math.min(5, Number(fields.times) || 1)),
+          rate: Number(fields.rate) || 1
+        });
+        toast('The replay is on the stream');
+      }
+    });
+    wireClipPreview(modal.form);
+  }
+
   // ------------------------------------------------------------- recording
-  function recordingMimeType() {
+  /** The container has to match the tracks: a webm with no audio track will not
+      load back through a MediaSource that was told it holds opus. */
+  function recordingMimeType(stream) {
     if (typeof MediaRecorder === 'undefined') return '';
-    const types = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'];
+    const audio = !stream || stream.getAudioTracks().length > 0;
+    const types = audio
+      ? ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/mp4']
+      : ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
     return types.find(t => MediaRecorder.isTypeSupported(t)) || '';
   }
 
   /** Records what the camera sends, so the game keeps a video after the stream ends. */
   function beginRecording(stream) {
-    const mimeType = recordingMimeType();
+    const mimeType = recordingMimeType(stream);
     if (!mimeType) return;
+    recordMime = mimeType;
     try {
       recordedChunks = [];
       recordStartedAt = Date.now();
       recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 1800000 });
-      recorder.ondataavailable = e => { if (e.data && e.data.size) recordedChunks.push(e.data); };
-      recorder.start(2000);
+      clipHeader = null;
+      clipChunks.length = 0;
+      recorder.ondataavailable = e => {
+        if (!e.data || !e.data.size) return;
+        recordedChunks.push(e.data);
+        // The first chunk carries the file header, so keep it with every clip.
+        if (!clipHeader) clipHeader = e.data;
+        clipChunks.push({ at: Date.now(), data: e.data });
+        const cutoff = Date.now() - CLIP_WINDOW_MS;
+        while (clipChunks.length > 1 && clipChunks[0].at < cutoff) clipChunks.shift();
+      };
+      recorder.start(1000);
     } catch {
       recorder = null;
     }
@@ -712,6 +1094,7 @@ export async function renderGame(app, id) {
         if (broadcasterActive && alive) refreshCloud(game.id);
       }, 5000);
       beginRecording(stream);
+      cameraStream = stream;
       videoEl.srcObject = stream;
       videoEl.muted = true;
       videoEl.play().catch(() => {});
@@ -726,6 +1109,7 @@ export async function renderGame(app, id) {
   }
 
   function stopBroadcast(sendOff = false) {
+    endReplay();
     clearInterval(cloudTimer);
     cloudTimer = null;
     if (broadcasterActive) {
@@ -736,6 +1120,7 @@ export async function renderGame(app, id) {
     if (broadcaster) broadcaster.stop(sendOff);
     broadcaster = null;
     broadcasterActive = false;
+    cameraStream = null;
     videoReady = false;
     videoEl.srcObject = null;
     renderStage();
@@ -845,6 +1230,7 @@ export async function renderGame(app, id) {
     if (!el) return;
     const act = el.dataset.act;
     if (act === 'copy') return copyText(location.href, 'Game link copied');
+    if (act === 'replay') return openReplayDialog();
     if (act === 'event') return sendEvent(el.dataset.side, el.dataset.type, el.dataset.points);
     if (act === 'clock-toggle') return mutate(`/games/${encodeURIComponent(game.id)}/clock`, { action: game.clock.running ? 'pause' : 'start' });
     if (act === 'clock-next') return mutate(`/games/${encodeURIComponent(game.id)}/clock`, { action: 'next' });
@@ -969,6 +1355,7 @@ export async function renderGame(app, id) {
     document.removeEventListener('webkitfullscreenchange', syncFsLabel);
     document.removeEventListener('keydown', onKey);
     setScreenFill(false);
+    endReplay();
     finishRecording().then(saveRecording);
     window.removeEventListener('pagehide', flushRecording);
     if (replayUrl) URL.revokeObjectURL(replayUrl);

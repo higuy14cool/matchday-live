@@ -286,10 +286,28 @@ export class Broadcaster {
     this.offer(viewerId);
   }
 
+  /** Swaps the picture (or the sound) every viewer receives, e.g. for a replay. */
+  async setTrack(track) {
+    if (!track) return;
+    this.outgoing = this.outgoing || new Map();
+    this.outgoing.set(track.kind, track);
+    for (const pc of this.peers.values()) {
+      const sender = pc.getSenders().find(s => s.track && s.track.kind === track.kind);
+      if (!sender) {
+        try { pc.addTrack(track, this.stream); } catch { /* connection closed */ }
+        continue;
+      }
+      try { await sender.replaceTrack(track); } catch (err) { console.warn('Could not swap the track', err); }
+    }
+  }
+
   peer(viewerId) {
     if (this.peers.has(viewerId)) return this.peers.get(viewerId);
     const pc = newPeer();
-    for (const track of this.stream.getTracks()) pc.addTrack(track, this.stream);
+    const outgoing = this.outgoing || new Map();
+    for (const track of this.stream.getTracks()) {
+      pc.addTrack(outgoing.get(track.kind) || track, this.stream);
+    }
     pc.onicecandidate = event => {
       if (event.candidate) {
         this.socket.send({ type: 'signal', to: viewerId, data: { kind: 'candidate', candidate: cleanCandidate(event.candidate) } });
