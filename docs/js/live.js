@@ -3,7 +3,7 @@ import * as cloud from './cloud.js';
 // Phones on mobile data sit behind carrier NAT, where a direct connection
 // rarely forms on its own: the relay below is the free Open Relay TURN
 // service, used only when a direct path fails.
-const ICE_SERVERS = [
+export const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:global.stun.twilio.com:3478' },
   { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
@@ -215,10 +215,11 @@ export class GameSocket {
 
     if (msg.kind === 'game') {
       const game = msg.game;
-      // A recording stays on the device that filmed it, so pointing the replay
-      // player at another device's file only ever ends in "the recording is gone".
+      // Another device's recording details are kept (marked remote): the
+      // replay player fetches the file from that device over the recording
+      // transfer link, so the video shows here too.
       if (game && game.recording && (typeof msg.from !== 'string' || !msg.from.startsWith(cloud.DEVICE_ID))) {
-        game.recording = null;
+        game.recording = { ...game.recording, remote: true };
       }
       this.emit('game', { type: 'game', game });
       return;

@@ -6,6 +6,7 @@
 import * as cloud from '../cloud.js';
 import { setStateProvider, publishLocal } from '../live.js';
 import { publicGame } from './gameplay.js';
+import { attachRecordingTransfer, setRecordPresenceListener } from './cloud-recordings.js';
 
 const TTL_MS = 24 * 60 * 60 * 1000; // keep the copy for a day, so the score card survives
 const lastSeen = new Map();
@@ -33,8 +34,10 @@ function metaFor(store, game) {
 function upsert(store, data) {
   const game = { ...data.game, cloudStreaming: Boolean(data.streaming), cloudAt: Date.now() };
   if (!game || !game.id || !game.tournamentId || !game.score || !game.clock) return;
-  // The video is only on the filming device; a replay button here would dead-end.
-  delete game.recording;
+  // Keep the recording's details, marked remote: this device fetches the
+  // video file from whichever device holds it (see cloud-recordings.js), so
+  // the replay shows here too instead of ending in "recording gone".
+  if (game.recording) game.recording = { ...game.recording, remote: true };
   const meta = data.meta || {};
 
   store.quiet = true;
@@ -101,6 +104,29 @@ function sweep(store) {
 }
 
 export function attachCloudGames(store) {
+  // A recording announcement carries the whole game, so a device opening the
+  // site after the broadcast rebuilds the card here and then fetches the
+  // video (cloud-recordings.js). Only unknown games: never overwrite ours.
+  setRecordPresenceListener(msg => {
+    if (!msg.game || !msg.game.id) return;
+    const existing = store.game(msg.game.id);
+    if (existing) {
+      // A viewer who watched live already has the card, just without the
+      // recording details: fill those in so the replay button appears.
+      if (!existing.recording && msg.game.recording) {
+        existing.recording = { ...msg.game.recording, remote: true };
+        existing.updatedAt = Date.now();
+        store.quiet = true;
+        try { store.save(); } finally { store.quiet = false; }
+        dispatchEvent(new CustomEvent('matchday:external-change'));
+      }
+      return;
+    }
+    lastSeen.set(msg.game.id, Date.now());
+    upsert(store, { game: msg.game, streaming: false, meta: msg.meta || {} });
+    dispatchEvent(new CustomEvent('matchday:external-change'));
+  });
+  attachRecordingTransfer(store);
   // What this device hands out while it is filming.
   setStateProvider(gameId => {
     const game = store.game(gameId);
@@ -117,7 +143,7 @@ export function attachCloudGames(store) {
     upsert(store, data);
     if (data.publicGame) {
       const pub = { ...data.publicGame };
-      delete pub.recording; // that file is on the other device
+      if (pub.recording) pub.recording = { ...pub.recording, remote: true };
       publishLocal(pub);
     }
     dispatchEvent(new CustomEvent('matchday:external-change'));

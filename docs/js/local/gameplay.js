@@ -136,7 +136,8 @@ function publicGame(g) {
         duration: g.recording.duration || null,
         size: g.recording.size || 0,
         startedAt: g.recording.startedAt || null,
-        savedAt: g.recording.savedAt || null
+        savedAt: g.recording.savedAt || null,
+        remote: Boolean(g.recording.remote)
       }
       : null,
     updatedAt: g.updatedAt

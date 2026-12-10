@@ -165,7 +165,7 @@ export async function renderGame(app, id) {
   let replayView = null;
   let replayUrl = null;
 
-  async function loadReplay(key) {
+  async function loadReplay(key, retried = false) {
     try {
       const res = await fetch(`/api/games/${encodeURIComponent(game.id)}/recording`);
       if (!res.ok) throw new Error('The recording is gone');
@@ -174,6 +174,15 @@ export async function renderGame(app, id) {
       replayUrl = URL.createObjectURL(blob);
       replayEl.src = replayUrl;
     } catch (err) {
+      // Not on this device yet: fetch it from whichever device holds it,
+      // then play the local copy.
+      if (!retried && alive) {
+        try {
+          const recordings = await import('../local/cloud-recordings.js');
+          toast('Downloading the recording from another device…');
+          if (await recordings.ensureRecording(game.id, game.recording)) return loadReplay(key, true);
+        } catch { /* fall through to the quiet failure below */ }
+      }
       console.warn('Could not load the recording', err);
       delete replayEl.dataset.key;
     }

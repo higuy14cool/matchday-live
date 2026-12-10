@@ -625,6 +625,8 @@ export function createBackend({ store, auth, publishGame = () => {} }) {
     };
     loaded.game.updatedAt = Date.now();
     store.save();
+    // Let the recording transfer link tell every other device at once.
+    dispatchEvent(new CustomEvent('matchday:recording-saved', { detail: { gameId: id } }));
     publishGame(loaded.game);
     return ok({ ok: true, game: publicGame(loaded.game) });
   }

@@ -188,3 +188,30 @@ export function clearState(gameId) {
 export function stateIsStale(data) {
   return !data || !data.at || Date.now() - data.at > ROOM_TTL_MS;
 }
+
+// ------------------------------------------------------------ recordings
+// A finished recording is too big for the broker, so it travels device to
+// device over a WebRTC data channel instead. These topics only carry the
+// "who has it" notes and the call setup; the video itself never touches the
+// broker.
+const recPresTopic = gameId => `${CONFIG.prefix}/recpres/${gameId}/${DEVICE_ID}`;
+const recTransferTopic = gameId => `${CONFIG.prefix}/rectransfer/${gameId}`;
+
+/** Retained note, one per device per game: "this device holds that recording". */
+export function publishRecordPresence(gameId, data) {
+  const body = { ...data, origin: DEVICE_ID, at: Date.now() };
+  send(recPresTopic(gameId), body, { retain: true });
+}
+
+export function onAnyRecordPresence(handler) {
+  return subscribe(`${CONFIG.prefix}/recpres/#`, handler);
+}
+
+/** Signalling for one game's transfer (requests, offers, answers, candidates). */
+export function sendRecordTransfer(gameId, payload) {
+  send(recTransferTopic(gameId), payload);
+}
+
+export function onRecordTransfer(handler, gameId) {
+  return subscribe(gameId ? recTransferTopic(gameId) : `${CONFIG.prefix}/rectransfer/#`, handler);
+}
